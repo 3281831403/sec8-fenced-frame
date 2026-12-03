@@ -21,11 +21,11 @@ _ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
 _LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
 
 TRANSITIONS = {
-    "created": {"activate": "active", "configure": "configured"},
+    "created": {"configure": "configured"},
     "configured": {"activate": "active"},
     "active": {"close": "closed", "freeze": "frozen"},
     "frozen": {"close": "closed"},
-    "closed": {"configure": "configured"},
+    "closed": {},
 }
 
 
@@ -63,7 +63,7 @@ def canonical_origin(url):
     if not authority or "@" in authority:
         raise ValueError("invalid url")
     host, colon, port = authority.partition(":")
-    host = host.strip(".")
+    host = host.rstrip(".").lower()
     if not host:
         raise ValueError("invalid url")
     for label in host.split("."):
@@ -75,6 +75,8 @@ def canonical_origin(url):
     number = int(port)
     if not 0 < number < 65536:
         raise ValueError("invalid url")
+    if number == 443:
+        return "https://" + host
     return "https://" + host + ":" + str(number)
 
 
@@ -103,16 +105,18 @@ def _parse_urls(text):
     body = text.strip()
     if not body:
         raise ValueError("invalid urls")
+    entries = [chunk.strip() for chunk in body.split(";")]
+    entries = [token for token in entries if token]
+    if not entries or len(entries) > MAX_ORIGINS:
+        raise ValueError("invalid urls")
     seen = []
     duplicated = False
-    for chunk in body.split(";"):
-        token = chunk.strip()
-        if not token:
-            continue
+    for token in entries:
         origin = canonical_origin(token)
+        if origin in seen:
+            duplicated = True
+            continue
         seen.append(origin)
-    if not seen or len(seen) > MAX_ORIGINS:
-        raise ValueError("invalid urls")
     return tuple(sorted(seen)), duplicated
 
 
@@ -136,6 +140,9 @@ def parse_frame(raw):
             raise ValueError("invalid frame")
         if field not in FRAME_PARAMS:
             warnings.append("unknown:" + field)
+            continue
+        if field in seen:
+            warnings.append("duplicate:" + field)
             continue
         seen[field] = value.strip()
     if "urls" not in seen:
@@ -161,13 +168,13 @@ def _check_frame(record):
     origins = record["origins"]
     if isinstance(origins, (str, bytes)) or not isinstance(origins, (list, tuple)):
         raise ValueError("invalid urls")
+    if not origins or len(origins) > MAX_ORIGINS:
+        raise ValueError("invalid urls")
     folded = []
     for item in origins:
         origin = canonical_origin(item)
         if origin not in folded:
             folded.append(origin)
-    if not folded or len(folded) > MAX_ORIGINS:
-        raise ValueError("invalid urls")
     apis = record["apis"]
     if isinstance(apis, (str, bytes)):
         apis = tuple(part for part in apis.split(",") if part.strip())
@@ -247,23 +254,38 @@ def register(registry, raws):
             parsed.append(_check_frame(item))
         else:
             raise ValueError("invalid frame")
-    snapshot = registry
-    registered = []
+    existing = set(registry["frames"]) | set(registry["closed"])
+    batch_ids = set()
     reports = []
+    refused = False
     for rec in parsed:
-        snapshot["frames"][rec["id"]] = {
+        ident = rec["id"]
+        if ident in existing or ident in batch_ids:
+            reports.append({"id": ident, "codes": ("duplicate-id",), "outcome": "register"})
+            refused = True
+        else:
+            reports.append({"id": ident, "codes": (), "outcome": "register"})
+        batch_ids.add(ident)
+    reports.sort(key=lambda row: row["id"])
+    if refused or not parsed:
+        return {
+            "registry": _copy(registry),
+            "registered": (),
+            "reports": tuple(reports),
+            "codes": ["no-registered-frames"],
+        }
+    new = _copy(registry)
+    for rec in parsed:
+        new["frames"][rec["id"]] = {
             "state": "created",
             "origins": tuple(rec["origins"]),
             "apis": tuple(rec["apis"]),
         }
-        registered.append(rec["id"])
-        reports.append({"id": rec["id"], "codes": (), "outcome": "register"})
-    reports.sort(key=lambda row: row["id"])
     return {
-        "registry": snapshot,
-        "registered": tuple(sorted(registered)),
+        "registry": new,
+        "registered": tuple(sorted(rec["id"] for rec in parsed)),
         "reports": tuple(reports),
-        "codes": [] if registered else ["no-registered-frames"],
+        "codes": [],
     }
 
 
@@ -279,6 +301,8 @@ def apply_action(registry, frame_id, action):
     row = registry["frames"].get(key)
     if row is None:
         return {"registry": _copy(registry), "frame": None, "codes": ("unknown-frame",)}
+    if row["state"] == "closed" and token == "close":
+        return {"registry": _copy(registry), "frame": None, "codes": ("already-closed",)}
     try:
         target = next_state(row["state"], token)
     except ValueError:
@@ -286,6 +310,9 @@ def apply_action(registry, frame_id, action):
     if token == "configure":
         if not row["origins"] or not row["apis"]:
             return {"registry": _copy(registry), "frame": None, "codes": ("incomplete-config",)}
+    if token == "activate":
+        if len(set(row["origins"])) < MIN_ACTIVE_ORIGINS:
+            return {"registry": _copy(registry), "frame": None, "codes": ("insufficient-origins",)}
     new = _copy(registry)
     new["frames"][key]["state"] = target
     new["actions"] = new["actions"] + 1
